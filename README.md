@@ -147,4 +147,3 @@ Or switch to **📊 Evaluation Suite** in the Streamlit sidebar (`streamlit run 
 
 ## 📜 License
 MIT License. Created for Gen AI RAG coursework.
-# Gen-AI-P5
