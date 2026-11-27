@@ -1,143 +1,44 @@
-import json
+from __future__ import annotations
+
 import os
 import re
 import time
 from statistics import mean
 from typing import Any, Callable, Sequence
 
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-
-load_dotenv()
-
-# ----------------------------------------
-# 1. GEMINI EVALUATOR SETUP
-# ----------------------------------------
-
-DEFAULT_EVAL_MODEL = os.getenv("GEMINI_EVAL_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-2.5-flash"
-
-# Approximate USD per 1M tokens for cost estimation when usage metadata is available.
-_MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "flash-lite": (0.075, 0.30),
-    "flash": (0.15, 0.60),
-    "pro": (1.25, 10.00),
-}
-
-_CLIENT_CACHE: dict[str, genai.Client] = {}
-
-
-def resolve_api_key(api_key: str | None = None) -> str | None:
-    """Resolve a Gemini API key from an explicit argument or environment variables."""
-    key = (api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-    return key or None
-
-
-def resolve_eval_model(model: str | None = None) -> str:
-    """Resolve the Gemini judge model name."""
-    return (
-        model
-        or os.getenv("GEMINI_EVAL_MODEL")
-        or os.getenv("GEMINI_MODEL")
-        or "gemini-2.5-flash"
-    )
-
-
-def get_genai_client(api_key: str | None = None) -> genai.Client:
-    """Lazily initialize and cache a google.genai Client for the resolved API key."""
-    resolved_key = resolve_api_key(api_key)
-    if not resolved_key:
-        raise ValueError(
-            "No Gemini API key found. Set GEMINI_API_KEY or GOOGLE_API_KEY in .env, "
-            "or pass api_key explicitly."
-        )
-    if resolved_key not in _CLIENT_CACHE:
-        _CLIENT_CACHE[resolved_key] = genai.Client(api_key=resolved_key)
-    return _CLIENT_CACHE[resolved_key]
-
-
-def extract_token_cost(ai_message: Any, model_name: str | None = None) -> float:
-    """Estimate USD cost from a LangChain AIMessage or usage metadata dict."""
-    usage = getattr(ai_message, "usage_metadata", None)
-    if usage is None and isinstance(ai_message, dict):
-        usage = ai_message
-    if not isinstance(usage, dict):
-        return 0.0
-
-    input_tokens = int(usage.get("input_tokens") or usage.get("prompt_token_count") or 0)
-    output_tokens = int(usage.get("output_tokens") or usage.get("candidates_token_count") or 0)
-    if input_tokens == 0 and output_tokens == 0:
-        return 0.0
-
-    normalized = (model_name or "").lower()
-    if "flash-lite" in normalized:
-        in_rate, out_rate = _MODEL_PRICING_PER_1M["flash-lite"]
-    elif "pro" in normalized:
-        in_rate, out_rate = _MODEL_PRICING_PER_1M["pro"]
-    else:
-        in_rate, out_rate = _MODEL_PRICING_PER_1M["flash"]
-
-    cost = (input_tokens * in_rate + output_tokens * out_rate) / 1_000_000
-    return round(cost, 6)
-
 
 def _extract_doc_id(doc: Any) -> Any:
-    """Extract a document/chunk identifier from a dict or LangChain Document."""
     if isinstance(doc, dict):
-        if "id" in doc and doc["id"] is not None:
+        if doc.get("id") is not None:
             return doc["id"]
-        if "chunk_id" in doc and doc["chunk_id"] is not None:
+        if doc.get("chunk_id") is not None:
             return doc["chunk_id"]
-        metadata = doc.get("metadata") or {}
-        return metadata.get("chunk_id")
-
+        return (doc.get("metadata") or {}).get("chunk_id")
     metadata = getattr(doc, "metadata", None) or {}
-    if "chunk_id" in metadata and metadata["chunk_id"] is not None:
+    if metadata.get("chunk_id") is not None:
         return metadata["chunk_id"]
     return getattr(doc, "id", None)
 
 
 def _extract_doc_text(doc: Any) -> str:
-    """Extract text content from a dict or LangChain Document."""
     if isinstance(doc, dict):
-        return str(doc.get("text") if "text" in doc else doc.get("page_content", ""))
+        return str(doc.get("text") or doc.get("page_content") or "")
     return str(getattr(doc, "page_content", ""))
 
 
-# ----------------------------------------
-# 2. RETRIEVAL METRICS
-# ----------------------------------------
-
 def hit_rate_at_k(retrieved_ids: Sequence[Any], relevant_ids: Sequence[Any], k: int = 5) -> int:
-    """
-    Checks whether at least one relevant document
-    appears in the top K retrieved documents.
-    """
-    top_k = retrieved_ids[:k]
-    return int(any(doc_id in relevant_ids for doc_id in top_k))
+    return int(any(doc_id in relevant_ids for doc_id in retrieved_ids[:k]))
 
 
 def reciprocal_rank(retrieved_ids: Sequence[Any], relevant_ids: Sequence[Any]) -> float:
-    """
-    Finds the rank of the first relevant document.
-    """
     for rank, doc_id in enumerate(retrieved_ids, start=1):
         if doc_id in relevant_ids:
             return 1 / rank
-
     return 0.0
 
 
-# ----------------------------------------
-# 3. REFUSAL DETECTION
-# ----------------------------------------
-
 def detect_refusal(answer: str) -> bool:
-    """
-    Basic refusal detection tailored to document-grounded RAG responses.
-    For production, use manual labels or an LLM judge.
-    """
-    refusal_phrases = [
+    refusal_phrases = (
         "i cannot answer",
         "i can't answer",
         "i don't know",
@@ -160,164 +61,60 @@ def detect_refusal(answer: str) -> bool:
         "no information about",
         "cannot find information",
         "could not find information",
+        "couldn't find a sufficiently relevant answer",
+    )
+    normalized = (answer or "").lower()
+    return any(phrase in normalized for phrase in refusal_phrases)
+
+
+def _offline_groundedness(
+    answer: str, retrieved_docs: Sequence[Any], refusal: bool
+) -> tuple[int, str]:
+    if refusal:
+        return 1, "The system abstained rather than asserting unsupported facts."
+
+    quoted_passages = re.findall(r"^>\s*(.+)$", answer or "", re.MULTILINE)
+    if not quoted_passages:
+        return 0, "No verbatim cited passage was found in the answer."
+
+    document_texts = [
+        " ".join(_extract_doc_text(doc).lower().split()) for doc in retrieved_docs
     ]
-
-    normalized_answer = (answer or "").lower()
-    return any(phrase in normalized_answer for phrase in refusal_phrases)
-
-
-# ----------------------------------------
-# 4. GROUNDEDNESS AND CORRECTNESS
-# ----------------------------------------
-
-def _parse_judge_json(raw_text: str) -> dict[str, Any]:
-    """Parse JSON returned by the judge LLM, tolerating markdown code fences."""
-    cleaned = (raw_text or "").strip()
-    cleaned = re.sub(r"^```json\s*|^```\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
-
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if not match:
-            raise
-        parsed = json.loads(match.group(0))
-
-    if not isinstance(parsed, dict):
-        raise ValueError("Judge response JSON must be an object.")
-    return parsed
+    for passage in quoted_passages:
+        normalized = " ".join(passage.lower().split())
+        if not any(normalized in text for text in document_texts):
+            return 0, "At least one displayed passage is not verbatim from retrieved context."
+    return 1, "Displayed passages were verified against retrieved context."
 
 
-def _to_binary_score(value: Any) -> int | None:
-    """Convert a score strictly to binary 0 or 1, preserving None."""
-    if value is None:
+def _offline_correctness(
+    answer: str, reference_answer: str | None, refusal: bool
+) -> int | None:
+    if reference_answer is None:
         return None
-    if isinstance(value, bool):
-        return int(value)
-    score = float(value)
-    return 1 if score >= 0.5 else 0
 
+    reference = reference_answer.lower()
+    if refusal:
+        return int(
+            any(phrase in reference for phrase in ("does not contain", "does not cover", "not covered"))
+        )
 
-def _normalize_matched_ids(raw_ids: Any, retrieved_ids: Sequence[Any]) -> list[Any]:
-    """Match judge-returned doc IDs back to the exact values/types in `retrieved_ids`."""
-    if not isinstance(raw_ids, list):
-        return []
-    raw_strs = {str(item).strip() for item in raw_ids if item is not None}
-    return [doc_id for doc_id in retrieved_ids if doc_id is not None and str(doc_id).strip() in raw_strs]
+    stop_words = {"a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+                  "in", "is", "it", "of", "on", "or", "the", "to", "with"}
 
+    def content_terms(text: str) -> set[str]:
+        terms = set(re.findall(r"[a-z0-9]+(?:\.[0-9]+)*", text.lower()))
+        return terms - stop_words
 
-def llm_judge(
-    question: str,
-    context: str,
-    answer: str,
-    reference_answer: str | None = None,
-    *,
-    api_key: str | None = None,
-    model: str | None = None,
-) -> dict[str, Any]:
-    """
-    Uses Gemini to evaluate:
-    1. Groundedness: Is the answer supported by context? (0 or 1)
-    2. Correctness: Is the answer factually correct? (0 or 1, or null if no reference)
-    3. Relevant Doc IDs: Which [Doc ID: ...] chunks in context directly answer the question.
+    expected_terms = content_terms(reference_answer)
+    if not expected_terms:
+        return 0
+    answer_terms = content_terms(answer)
+    coverage = len(expected_terms & answer_terms) / len(expected_terms)
+    required_numbers = set(re.findall(r"\b\d+(?:\.\d+)?\b", reference_answer))
+    answer_numbers = set(re.findall(r"\b\d+(?:\.\d+)?\b", answer))
+    return int(coverage >= 0.4 and required_numbers.issubset(answer_numbers))
 
-    Scores are strictly binary: 0 or 1.
-    """
-    prompt = f"""
-You are an evaluator for a RAG chatbot.
-
-Evaluate the following response.
-
-QUESTION:
-{question}
-
-RETRIEVED DOCUMENT CONTEXT:
-{context}
-
-REFERENCE ANSWER:
-{reference_answer if reference_answer else "Not provided"}
-
-CHATBOT ANSWER:
-{answer}
-
-Evaluate these metrics:
-
-1. Groundedness (0 or 1):
-Are all claims and policy citations in the chatbot answer supported by
-the retrieved document context?
-Return 1 if fully supported (including accurate refusal when context lacks the answer), or 0 if unsupported or misattributed.
-
-2. Correctness (0 or 1):
-Is the chatbot answer factually correct and consistent with the reference answer?
-Return 1 if factually accurate and complete, or 0 if incorrect or missing key details.
-
-If no reference answer is provided, return null
-for correctness rather than guessing.
-
-3. Relevant Doc IDs:
-If chunks are labeled with [Doc ID: X], list the IDs of chunks that contain relevant information to answer the question (or [] if none are relevant).
-
-Return ONLY valid JSON in this format:
-
-{{
-    "groundedness": 0,
-    "correctness": null,
-    "relevant_doc_ids": [],
-    "reason": "Short explanation"
-}}
-
-Use ONLY integer 0 or 1 for groundedness and correctness (never decimals).
-"""
-
-    eval_client = get_genai_client(api_key)
-    eval_model = resolve_eval_model(model)
-
-    response = eval_client.models.generate_content(
-        model=eval_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.0,
-        ),
-    )
-
-    if not response.text:
-        return {
-            "groundedness": None,
-            "correctness": None,
-            "relevant_doc_ids": [],
-            "reason": "Empty response from judge model.",
-        }
-
-    try:
-        parsed = _parse_judge_json(response.text)
-    except (json.JSONDecodeError, ValueError) as exc:
-        return {
-            "groundedness": None,
-            "correctness": None,
-            "relevant_doc_ids": [],
-            "reason": f"Failed to parse judge JSON: {exc}",
-        }
-
-    groundedness = _to_binary_score(parsed.get("groundedness"))
-    correctness = (
-        None if reference_answer is None else _to_binary_score(parsed.get("correctness"))
-    )
-    relevant_doc_ids = parsed.get("relevant_doc_ids")
-    if not isinstance(relevant_doc_ids, list):
-        relevant_doc_ids = []
-
-    return {
-        "groundedness": groundedness,
-        "correctness": correctness,
-        "relevant_doc_ids": relevant_doc_ids,
-        "reason": str(parsed.get("reason", "")),
-    }
-
-
-# ----------------------------------------
-# 5. COMPLETE EVALUATION FOR ONE QUESTION
-# ----------------------------------------
 
 def evaluate_question(
     question: str,
@@ -329,82 +126,41 @@ def evaluate_question(
     cost: float = 0.0,
     delay: float = 0.0,
     was_refused: bool | None = None,
-    *,
-    api_key: str | None = None,
-    model: str | None = None,
-    run_judge: bool = True,
-    infer_relevant_from_judge: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate a single RAG turn across retrieval, refusal, and LLM-judge metrics."""
+    """Evaluate an offline extractive RAG turn without network calls."""
     retrieved_ids = [_extract_doc_id(doc) for doc in retrieved_docs]
-    context_blocks = []
-    for doc, doc_id in zip(retrieved_docs, retrieved_ids):
-        text = _extract_doc_text(doc)
-        if doc_id is not None:
-            context_blocks.append(f"[Doc ID: {doc_id}]\n{text}")
-        else:
-            context_blocks.append(text)
-    context = "\n\n".join(context_blocks)
-
-    # Refusal metric
     refusal = detect_refusal(answer) if was_refused is None else bool(was_refused)
-
-    # LLM evaluation
-    if run_judge:
-        judged = llm_judge(
-            question,
-            context,
-            answer,
-            reference_answer,
-            api_key=api_key,
-            model=model,
-        )
-    else:
-        judged = {
-            "groundedness": None,
-            "correctness": None,
-            "relevant_doc_ids": [],
-            "reason": "LLM judge skipped.",
-        }
-
-    # Retrieval metrics (explicit ground-truth IDs, or judge-inferred IDs during live chat)
-    effective_relevant_ids = relevant_doc_ids
-    if effective_relevant_ids is None and infer_relevant_from_judge and run_judge:
-        effective_relevant_ids = _normalize_matched_ids(
-            judged.get("relevant_doc_ids"), retrieved_ids
-        )
-
-    if effective_relevant_ids is None:
+    if relevant_doc_ids is None:
         hit = None
         mrr = None
     else:
-        hit = hit_rate_at_k(retrieved_ids, effective_relevant_ids, k)
-        mrr = reciprocal_rank(retrieved_ids, effective_relevant_ids)
+        hit = hit_rate_at_k(retrieved_ids, relevant_doc_ids, k)
+        mrr = reciprocal_rank(retrieved_ids, relevant_doc_ids)
 
+    groundedness, groundedness_note = _offline_groundedness(answer, retrieved_docs, refusal)
+    correctness = _offline_correctness(answer, reference_answer, refusal)
+    correctness_note = (
+        "No reference answer is available for this question."
+        if reference_answer is None
+        else "Correctness uses reference-term coverage and required numeric facts."
+    )
     return {
         "question": question,
         "hit_rate_at_k": hit,
         "mrr": mrr,
-        "groundedness": judged["groundedness"],
-        "correctness": judged["correctness"],
+        "groundedness": groundedness,
+        "correctness": correctness,
         "refusal": int(refusal),
-        "cost": cost,
+        "cost": 0.0,
         "delay_seconds": delay,
-        "judge_reason": judged.get("reason", ""),
+        "evaluation_note": f"{groundedness_note} {correctness_note}",
     }
 
 
-# ----------------------------------------
-# 6. EVALUATE MULTIPLE QUESTIONS
-# ----------------------------------------
-
 def calculate_summary(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Compute average evaluation metrics across a list of evaluation results."""
     def average_metric(key: str) -> float | None:
-        values = [r[key] for r in results if r.get(key) is not None]
+        values = [result[key] for result in results if result.get(key) is not None]
         return mean(values) if values else None
-
-    total = len(results)
 
     return {
         "Hit Rate at K": average_metric("hit_rate_at_k"),
@@ -414,35 +170,22 @@ def calculate_summary(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "Refusal Rate": average_metric("refusal"),
         "Average Cost": average_metric("cost"),
         "Average Delay (seconds)": average_metric("delay_seconds"),
-        "Total Questions": total,
+        "Total Questions": len(results),
     }
 
 
-# ----------------------------------------
-# 7. DISPLAY RESULTS
-# ----------------------------------------
-
 def display_results(results: Sequence[dict[str, Any]]) -> None:
-    """Pretty-print per-question evaluation results and the final summary."""
-    print("\n========== RAG EVALUATION (0 or 1 SCORES) ==========\n")
-
-    for i, result in enumerate(results, start=1):
-        print(f"\nQuestion {i}: {result['question']}")
+    print("\n========== OFFLINE RAG EVALUATION ==========\n")
+    for index, result in enumerate(results, start=1):
+        print(f"\nQuestion {index}: {result['question']}")
         for key, value in result.items():
             if key != "question":
                 print(f"{key}: {value}")
 
-    summary = calculate_summary(results)
-
     print("\n========== FINAL SUMMARY ==========\n")
-
-    for metric, score in summary.items():
+    for metric, score in calculate_summary(results).items():
         print(f"{metric}: {score}")
 
-
-# ----------------------------------------
-# 8. ALDERBRIDGE RULEBOOK BENCHMARK SUITE
-# ----------------------------------------
 
 ALDERBRIDGE_BENCHMARK: list[dict[str, Any]] = [
     {
@@ -491,7 +234,7 @@ ALDERBRIDGE_BENCHMARK: list[dict[str, Any]] = [
     },
     {
         "question": "Can I bring a pet dog to work?",
-        "relevant_doc_ids": None,
+        "relevant_doc_ids": [],
         "reference_answer": (
             "The Alderbridge Employee Rulebook does not contain a policy covering bringing pets "
             "or dogs to work."
@@ -508,89 +251,55 @@ _QUICK_QUERY_ALIASES: dict[str, int] = {
 
 
 def lookup_benchmark_case(question: str) -> dict[str, Any] | None:
-    """Return a matching benchmark case (ground-truth chunk IDs & reference) if known."""
     normalized = " ".join((question or "").strip().lower().split())
     for case in ALDERBRIDGE_BENCHMARK:
         if " ".join(case["question"].lower().split()) == normalized:
             return case
-    alias_idx = _QUICK_QUERY_ALIASES.get(normalized)
-    if alias_idx is not None:
-        return ALDERBRIDGE_BENCHMARK[alias_idx]
-    return None
+    alias_index = _QUICK_QUERY_ALIASES.get(normalized)
+    return ALDERBRIDGE_BENCHMARK[alias_index] if alias_index is not None else None
 
 
 def run_benchmark_evaluation(
-    ask_fn: Callable[[str], tuple[list[Any], str, float]],
+    ask_fn: Callable[[str], tuple[Sequence[Any], str, float]],
     cases: Sequence[dict[str, Any]] | None = None,
     *,
     k: int = 3,
-    api_key: str | None = None,
-    model: str | None = None,
-    run_judge: bool = True,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """
-    Run the benchmark suite through a chatbot callable.
-
-    `ask_fn(question)` must return `(retrieved_docs, answer, cost)`.
-    """
     dataset = list(cases) if cases is not None else ALDERBRIDGE_BENCHMARK
-    results: list[dict[str, Any]] = []
-    total = len(dataset)
-
-    for idx, case in enumerate(dataset, start=1):
+    results = []
+    for index, case in enumerate(dataset, start=1):
         question = case["question"]
         if progress_callback:
-            progress_callback(idx, total, question)
-
+            progress_callback(index, len(dataset), question)
         start = time.perf_counter()
         retrieved_docs, answer, cost = ask_fn(question)
         delay = round(time.perf_counter() - start, 3)
-
-        result = evaluate_question(
-            question=question,
-            retrieved_docs=retrieved_docs,
-            answer=answer,
-            relevant_doc_ids=case.get("relevant_doc_ids"),
-            reference_answer=case.get("reference_answer"),
-            k=k,
-            cost=cost,
-            delay=delay,
-            api_key=api_key,
-            model=model,
-            run_judge=run_judge,
+        results.append(
+            evaluate_question(
+                question=question,
+                retrieved_docs=retrieved_docs,
+                answer=answer,
+                relevant_doc_ids=case.get("relevant_doc_ids"),
+                reference_answer=case.get("reference_answer"),
+                k=k,
+                cost=cost,
+                delay=delay,
+            )
         )
-        results.append(result)
-
     return results, calculate_summary(results)
 
 
 def main() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """
-    Connect directly to the preexisting chatbot project (rag_pdf.py + chat.py),
-    run the full RAG evaluation benchmark, and display binary (0/1) results.
-    """
-    import sys
-
     if not os.path.exists("./chroma_db"):
         import rag_pdf
         rag_pdf.main()
 
     import chat
 
-    if not chat.llm:
-        print("Error: Set GOOGLE_API_KEY or GEMINI_API_KEY in .env to run full RAG evaluation.")
-        sys.exit(1)
-
-    eval_model = resolve_eval_model(os.getenv("GEMINI_EVAL_MODEL") or chat.active_model_name)
-    eval_results, summary = run_benchmark_evaluation(
-        chat.run_rag_turn,
-        k=3,
-        api_key=chat.api_key,
-        model=eval_model,
-    )
-    display_results(eval_results)
-    return eval_results, summary
+    results, summary = run_benchmark_evaluation(chat.run_rag_turn, k=3)
+    display_results(results)
+    return results, summary
 
 
 if __name__ == "__main__":

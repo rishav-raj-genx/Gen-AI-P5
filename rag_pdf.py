@@ -1,16 +1,11 @@
 import os
 import re
+from offline_rag import build_mmr_retriever, extractive_answer, load_local_embeddings
+
 import chromadb
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_experimental.text_splitter import SemanticChunker
-try:
-    from langchain_huggingface import HuggingFaceEmbeddings
-except ImportError:
-    from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
-from langchain_core.output_parsers import StrOutputParser
 
 
 def clean_pdf_text(text: str) -> str:
@@ -102,11 +97,7 @@ def main():
 
     # 2. Embedding Model (Normalized for Cosine Space)
     print("Initializing embedding model (sentence-transformers/all-MiniLM-L6-v2)...")
-    embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True}
-    )
+    embeddings = load_local_embeddings()
 
     # 3. Semantic Chunking
     print("Performing Semantic Chunking...")
@@ -153,14 +144,7 @@ def main():
     )
 
     # MMR (Maximal Marginal Relevance) Retriever
-    mmr_retriever = vectorstore.as_retriever(
-        search_type="mmr",
-        search_kwargs={
-            "k": 3,
-            "fetch_k": 10,
-            "lambda_mult": 0.7
-        }
-    )
+    mmr_retriever = build_mmr_retriever(vectorstore)
     print("Created Similarity and MMR Retrievers.")
 
     # 6. Test Retrieval
@@ -178,45 +162,13 @@ def main():
         docs = mmr_retriever.invoke(query)
         print(format_docs(docs))
 
-    # 7. LCEL RAG Chain
+    # 7. Offline extractive RAG answer
     print("\n" + "=" * 75)
-    print("LCEL RAG PROMPT CHAIN TEST")
+    print("OFFLINE EXTRACTIVE RAG TEST")
     print("=" * 75)
-
-    prompt_template = ChatPromptTemplate.from_template("""You are an expert HR assistant answering questions based solely on the official Alderbridge Employee Rulebook.
-
-Official Context:
-{context}
-
-Employee Question:
-{question}
-
-Answer with concise, policy-compliant instructions and cite the applicable Policy ID or Section:""")
-
-    rag_prompt_chain = (
-        {"context": mmr_retriever | format_docs, "question": RunnablePassthrough()}
-        | prompt_template
-    )
-
     test_q = "What happens if I need to report a workplace injury or hazard?"
-    assembled = rag_prompt_chain.invoke(test_q)
-    print(f"\nQuestion: {test_q}\n")
-    print("Assembled Context:\n", assembled.to_string()[:400], "...")
-
-    # Optional Gemini LLM invocation if API key is present
-    api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-    if api_key:
-        try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-            model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-            llm = ChatGoogleGenerativeAI(model=model_name, google_api_key=api_key, temperature=0)
-            full_chain = rag_prompt_chain | llm | StrOutputParser()
-            response = full_chain.invoke(test_q)
-            print("\nGemini Answer:\n", response)
-        except Exception as e:
-            print("\nLLM call error:", e)
-    else:
-        print("\n[GOOGLE_API_KEY / GEMINI_API_KEY not set - prompt context generated successfully for offline execution]")
+    retrieved_docs = mmr_retriever.invoke(test_q)
+    print(f"\nQuestion: {test_q}\n{extractive_answer(test_q, retrieved_docs)}")
 
 
 if __name__ == "__main__":

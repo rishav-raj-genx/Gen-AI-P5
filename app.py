@@ -1,28 +1,16 @@
 import json
 import os
 import time
+from offline_rag import build_mmr_retriever, extractive_answer, load_local_embeddings
+
 import streamlit as st
 import chromadb
-from dotenv import load_dotenv
-
-# Load environment variables
-load_dotenv()
-
 from langchain_chroma import Chroma
-try:
-    from langchain_huggingface import HuggingFaceEmbeddings
-except ImportError:
-    from langchain_community.embeddings import HuggingFaceEmbeddings
-
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
 
 from evaluator import (
     ALDERBRIDGE_BENCHMARK,
     calculate_summary,
     evaluate_question,
-    extract_token_cost,
     lookup_benchmark_case,
     run_benchmark_evaluation,
 )
@@ -38,16 +26,6 @@ st.set_page_config(
 # Constants
 DB_DIR = "./chroma_db"
 COLLECTION_NAME = "alderbridge_employee_rulebook"
-DEFAULT_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY", "")
-DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-MODEL_OPTIONS = list(dict.fromkeys([
-    DEFAULT_MODEL,
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
-]))
-EVAL_MODEL_OPTIONS = ["Same as Chat Model", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
 # Custom CSS for styling
 st.markdown("""
@@ -86,65 +64,24 @@ st.markdown("""
 
 
 @st.cache_resource
-def load_rag_components(api_key: str, model_name: str):
-    """Initializes and caches the local vector store, prompt template, and Gemini LLM."""
-    embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True}
-    )
-
+def load_rag_components():
+    """Initialize and cache the local vector store and retriever."""
     client = chromadb.PersistentClient(path=DB_DIR)
     vectorstore = Chroma(
         client=client,
         collection_name=COLLECTION_NAME,
-        embedding_function=embeddings
+        embedding_function=load_local_embeddings(),
     )
-
-    retriever = vectorstore.as_retriever(
-        search_type="mmr",
-        search_kwargs={"k": 3, "fetch_k": 10, "lambda_mult": 0.7}
-    )
-
-    prompt = ChatPromptTemplate.from_template("""You are an expert HR Policy Advisor for Alderbridge Office Systems.
-Answer the employee's question accurately, clearly, and solely based on the official Alderbridge Employee Rulebook context provided below.
-
-Official Policy Context:
-{context}
-
-Employee Question:
-{question}
-
-Guidelines:
-1. Provide a direct, helpful, and policy-compliant answer.
-2. Cite the exact Policy Number (e.g., Policy 02.01) and Section name whenever available.
-3. If the context does not contain the information, state that clearly instead of speculating.""")
-
-    llm = (
-        ChatGoogleGenerativeAI(
-            model=model_name,
-            google_api_key=api_key,
-            temperature=0.1
-        )
-        if api_key
-        else None
-    )
-
-    return retriever, prompt, llm
+    return build_mmr_retriever(vectorstore)
 
 
-def run_rag_turn(retriever, prompt, llm, query: str, model_name: str):
-    """Execute retrieval + generation and return `(docs, answer, cost, delay)`."""
+def run_rag_turn(retriever, query: str):
+    """Retrieve local passages and return `(docs, answer, cost, delay)`."""
     start = time.perf_counter()
     docs = retriever.invoke(query)
-    context_str = "\n\n".join(
-        [f"[Page {d.metadata.get('page', 0) + 1}]:\n{d.page_content.strip()}" for d in docs]
-    )
-    ai_message = llm.invoke(prompt.invoke({"context": context_str, "question": query}))
-    answer = StrOutputParser().invoke(ai_message)
+    answer = extractive_answer(query, docs)
     delay = round(time.perf_counter() - start, 3)
-    cost = extract_token_cost(ai_message, model_name)
-    return docs, answer, cost, delay
+    return docs, answer, 0.0, delay
 
 
 def render_eval_expander(eval_result: dict):
@@ -163,10 +100,10 @@ def render_eval_expander(eval_result: dict):
         c4.metric("Correctness (0/1)", str(correctness) if correctness is not None else "N/A")
         c5.metric("Refusal (0/1)", str(eval_result.get("refusal", 0)))
         c6.metric("Delay", f"{eval_result.get('delay_seconds', 0.0):.2f}s")
-        c7.metric("Est. Cost", f"${eval_result.get('cost', 0.0):.6f}")
+        c7.metric("Local Cost", f"${eval_result.get('cost', 0.0):.6f}")
 
-        if eval_result.get("judge_reason"):
-            st.caption(f"**Judge Reason:** {eval_result['judge_reason']}")
+        if eval_result.get("evaluation_note"):
+            st.caption(f"**Offline metric notes:** {eval_result['evaluation_note']}")
 
 
 # Initialize session state
@@ -182,23 +119,12 @@ if "eval_results" not in st.session_state:
 
 # Sidebar configuration
 with st.sidebar:
-    st.image("https://img.icons8.com/fluency/96/policy-document.png", width=64)
+    st.markdown("## 📖")
     st.title("Rulebook Settings")
 
     mode = st.radio("Workspace Mode", ["💬 Chat Assistant", "📊 Evaluation Suite"])
-
-    api_key = st.text_input("Gemini API Key", value=DEFAULT_KEY, type="password")
-    model_name = st.selectbox("Gemini Model", MODEL_OPTIONS, index=0)
-
     st.markdown("---")
-    st.subheader("Evaluation Settings")
-    enable_live_eval = st.toggle(
-        "Live RAG Judge",
-        value=True,
-        help="Automatically evaluate each answer for Groundedness, Refusal, Latency, and Cost."
-    )
-    eval_model_choice = st.selectbox("Judge Model", EVAL_MODEL_OPTIONS, index=0)
-    eval_model = model_name if eval_model_choice == "Same as Chat Model" else eval_model_choice
+    st.caption("Offline extractive answers · No API key · Local inference cost: $0")
     session_metrics_slot = st.empty()
 
 
@@ -210,6 +136,7 @@ def render_sidebar_session_metrics():
     h_avg = summary["Hit Rate at K"]
     m_avg = summary["MRR"]
     g_avg = summary["Groundedness"]
+    c_avg = summary["Correctness"]
     with session_metrics_slot.container():
         st.markdown("**Session Metrics**")
         st.caption(
@@ -217,7 +144,9 @@ def render_sidebar_session_metrics():
             f"Hit Rate: {f'{h_avg:.2f}' if h_avg is not None else 'N/A'} | "
             f"MRR: {f'{m_avg:.2f}' if m_avg is not None else 'N/A'} | "
             f"Groundedness: {f'{g_avg:.2f}' if g_avg is not None else 'N/A'} | "
+            f"Correctness: {f'{c_avg:.2f}' if c_avg is not None else 'N/A'} | "
             f"Refusal: {summary['Refusal Rate']:.0%} | "
+            f"Cost: ${summary['Average Cost']:.6f} | "
             f"Delay: {summary['Average Delay (seconds)']:.2f}s"
         )
 
@@ -235,6 +164,7 @@ with st.sidebar:
     st.markdown("**Chunking:** Semantic (Sentence Distance)")
     st.markdown("**Embeddings:** `all-MiniLM-L6-v2` (Local)")
     st.markdown("**Distance Space:** Cosine Similarity")
+    st.success("🔒 No external model or judge calls")
 
     quick_queries = [
         "What are standard office hours and breaks?",
@@ -251,9 +181,6 @@ st.markdown("<div class='sub-header'>Instant, verified answers grounded in the o
 
 # Function to process user question
 def handle_query(user_query: str):
-    if not api_key:
-        st.warning("Please enter your Gemini API Key in the sidebar to ask questions.")
-        return
     if not os.path.exists(DB_DIR):
         st.error(f"Local Chroma DB not found at '{DB_DIR}'. Run `python rag_pdf.py` first to build the index.")
         return
@@ -263,10 +190,10 @@ def handle_query(user_query: str):
         st.markdown(user_query)
 
     with st.chat_message("assistant"):
-        with st.spinner("Searching official rulebook & generating answer..."):
+        with st.spinner("Searching the local rulebook..."):
             try:
-                retriever, prompt, llm = load_rag_components(api_key, model_name)
-                docs, answer, cost, delay = run_rag_turn(retriever, prompt, llm, user_query, model_name)
+                retriever = load_rag_components()
+                docs, answer, cost, delay = run_rag_turn(retriever, user_query)
 
                 # Prepare sources for expander
                 sources = []
@@ -302,12 +229,6 @@ def handle_query(user_query: str):
                         k=3,
                         cost=cost,
                         delay=delay,
-                        api_key=api_key,
-                        model=eval_model,
-                        run_judge=enable_live_eval,
-                        infer_relevant_from_judge=(
-                            matched_case is None or matched_case.get("relevant_doc_ids") is None
-                        ),
                     )
                     st.session_state.eval_results.append(eval_result)
                     render_sidebar_session_metrics()
@@ -359,8 +280,8 @@ if mode == "💬 Chat Assistant":
 else:
     st.subheader("🧪 Alderbridge RAG Benchmark Evaluation")
     st.write(
-        "Run automated retrieval (`Hit Rate @ K`, `MRR`), refusal detection, latency, cost, "
-        "and Gemini LLM-judge (`Groundedness`, `Correctness`) evaluation across the benchmark dataset."
+        "Run the benchmark entirely offline. Groundedness checks verbatim source passages; "
+        "correctness is a local reference-term and numeric-fact heuristic."
     )
 
     with st.expander(f"Preview Benchmark Dataset ({len(ALDERBRIDGE_BENCHMARK)} questions)"):
@@ -368,7 +289,7 @@ else:
             [
                 {
                     "Question": c["question"],
-                    "Relevant Chunk IDs": str(c["relevant_doc_ids"]) if c["relevant_doc_ids"] is not None else "Out-of-scope (Refusal)",
+                    "Relevant Chunk IDs": str(c["relevant_doc_ids"]) if c["relevant_doc_ids"] else "Out-of-scope (Refusal)",
                     "Reference Answer": c["reference_answer"],
                 }
                 for c in ALDERBRIDGE_BENCHMARK
@@ -378,28 +299,23 @@ else:
         )
 
     if st.button("🚀 Run Full Benchmark Evaluation", type="primary"):
-        if not api_key:
-            st.warning("Please enter your Gemini API Key in the sidebar first.")
-        elif not os.path.exists(DB_DIR):
+        if not os.path.exists(DB_DIR):
             st.error(f"Local Chroma DB not found at '{DB_DIR}'. Run `python rag_pdf.py` first to build the index.")
         else:
             try:
-                retriever, prompt, llm = load_rag_components(api_key, model_name)
+                retriever = load_rag_components()
                 progress_bar = st.progress(0.0, text="Starting evaluation...")
 
                 def _on_progress(idx: int, total: int, q: str):
                     progress_bar.progress(idx / total, text=f"Evaluating {idx}/{total}: {q}")
 
                 def _ask(q: str):
-                    docs, answer, cost, _ = run_rag_turn(retriever, prompt, llm, q, model_name)
+                    docs, answer, cost, _ = run_rag_turn(retriever, q)
                     return docs, answer, cost
 
                 results, summary = run_benchmark_evaluation(
                     _ask,
                     k=3,
-                    api_key=api_key,
-                    model=eval_model,
-                    run_judge=True,
                     progress_callback=_on_progress,
                 )
                 progress_bar.empty()

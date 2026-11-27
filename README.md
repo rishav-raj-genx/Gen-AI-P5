@@ -3,10 +3,9 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![LangChain](https://img.shields.io/badge/LangChain-1.5+-green.svg)](https://www.langchain.com/)
 [![ChromaDB](https://img.shields.io/badge/ChromaDB-Local%20Vector%20Store-orange.svg)](https://www.trychroma.com/)
-[![Google Gemini](https://img.shields.io/badge/Google%20Gemini-3.5%20Flash-4285F4.svg)](https://aistudio.google.com/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-UI-FF4B4B.svg)](https://streamlit.io/)
 
-An end-to-end, production-grade **Retrieval-Augmented Generation (RAG)** assistant built to ingest, clean, semantically chunk, index, and query workplace policy documentation (`Alderbridge-Employee-Rulebook.pdf`).
+An offline **Retrieval-Augmented Generation (RAG)** assistant for workplace policy documentation (`Alderbridge-Employee-Rulebook.pdf`). It retrieves locally embedded policy chunks and answers with verbatim, cited excerpts; no API key or remote LLM is used.
 
 ---
 
@@ -16,7 +15,8 @@ An end-to-end, production-grade **Retrieval-Augmented Generation (RAG)** assista
 * **Semantic Chunking:** Leverages LangChain's `SemanticChunker` (`percentile: 90`) with `sentence-transformers/all-MiniLM-L6-v2` to split text strictly at natural semantic boundary shifts rather than arbitrary token cuts.
 * **Local Persistent Vector Database:** Stores normalized embeddings in a local **Chroma** database using Cosine Distance (`hnsw:space: cosine`).
 * **Maximal Marginal Relevance (MMR) Retrieval:** Balances semantic relevance and chunk diversity (`lambda_mult=0.7`, `k=3`, `fetch_k=10`) to eliminate redundancy.
-* **Grounding & Zero Hallucination:** Strict prompt constraints ensure the chatbot only answers using verified context and cites exact Policy IDs and page numbers.
+* **Extractive answers:** Returns short verbatim excerpts from retrieved policy chunks with page and chunk citations; abstains when no retrieved passage shares enough query terms.
+* **Offline by default:** Local Chroma database and cached sentence-transformer embeddings; Hugging Face loading is configured for offline-only mode, and Streamlit telemetry is disabled.
 * **Multiple Interfaces:**
   * 🌐 **Streamlit Web App:** Full-featured conversational UI with collapsible source citations.
   * 💻 **Interactive CLI:** Terminal-based REPL for instant query testing.
@@ -36,10 +36,8 @@ flowchart TD
     
     Query["User Question"] --> MMR["MMR Retriever (k=3, fetch_k=10)"]
     ChromaDB --> MMR
-    MMR --> Prompt["Context-Augmented Prompt Template"]
-    Query --> Prompt
-    Prompt --> Gemini["Google Gemini (gemini-3.5-flash-lite)"]
-    Gemini --> Answer["Grounded Answer + Page & Policy Citations"]
+    MMR --> Extract["Local extractive answer"]
+    Extract --> Answer["Verbatim excerpts + page and chunk citations"]
 ```
 
 ---
@@ -48,14 +46,14 @@ flowchart TD
 
 ```text
 ├── Alderbridge-Employee-Rulebook.pdf  # Sample document
-├── rag_pdf.ipynb                      # Complete Jupyter Notebook walkthrough
+├── rag_pdf.ipynb                      # Offline pipeline walkthrough
 ├── app.py                             # Streamlit Web Chatbot UI + Evaluation Suite
 ├── chat.py                            # Interactive CLI Chat interface + Evaluation
-├── evaluator.py                       # RAG evaluation metrics, Gemini LLM judge & benchmark suite
+├── evaluator.py                       # Offline retrieval and answer metrics
+├── offline_rag.py                     # Local embeddings, retrieval, and extractive answers
 ├── rag_pdf.py                         # Standalone execution pipeline
 ├── requirements.txt                   # Project dependencies
-├── .env.example                       # Environment variables template
-├── .gitignore                         # Secure Git exclusions
+├── .streamlit/config.toml             # Disable Streamlit usage telemetry
 └── README.md                          # Documentation
 ```
 
@@ -71,26 +69,23 @@ cd Gen-AI-3rd-Rag-Chatbot
 
 ### 2. Set Up Virtual Environment
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Configure API Key
-Create a `.env` file from the example template:
+### 3. Prepare the embedding model
+Download the embedding model once while internet access is available. The application itself loads it from the local cache only:
 ```bash
-cp .env.example .env
+python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
 ```
-Add your free Google Gemini API key from [Google AI Studio](https://aistudio.google.com/):
-```env
-GOOGLE_API_KEY=your_actual_gemini_api_key_here
-GEMINI_MODEL=gemini-3.5-flash-lite
-```
+Install dependencies and cache the model before disconnecting. For a fully air-gapped machine, transfer the installed Python environment and Hugging Face model cache to it.
 
-### 4. Build Index & Run Standalone Pipeline
+### 4. Build the local index
 ```bash
 python rag_pdf.py
 ```
+This reads the PDF, creates semantic chunks, and writes the local Chroma database.
 
 ---
 
@@ -122,11 +117,12 @@ jupyter notebook rag_pdf.ipynb
 
 ## 🧪 Grounding, Evaluation & Verification Benchmarks
 
-The project includes a built-in RAG evaluation framework (`evaluator.py`) integrated into both `app.py` and `chat.py`:
-- **Retrieval Metrics:** `Hit Rate @ K` and `MRR` (Mean Reciprocal Rank) over chunk IDs.
-- **Refusal Detection:** Automatic detection of grounded refusals on out-of-scope questions.
-- **Gemini LLM Judge:** Automated `Groundedness` and `Correctness` scoring (`0.0–1.0`) with JSON output and reasoning.
-- **Latency & Cost Tracking:** Per-turn response delay and token-based cost estimates.
+The built-in evaluator runs locally in `app.py`, `chat.py`, and `evaluator.py`:
+- **Hit Rate @ K and MRR:** Compared with known benchmark chunk IDs. Custom questions without labels show `N/A`.
+- **Groundedness:** Verifies that every displayed quoted passage exists verbatim in retrieved context; a conservative refusal is marked grounded.
+- **Correctness:** For known benchmark questions, checks reference-term coverage and required numeric facts. This is a deterministic heuristic, not an LLM judgment; unlabelled questions show `N/A`.
+- **Refusal:** Detects the application's explicit abstention response.
+- **Cost and latency:** Local inference cost is `$0.000000` per turn (excluding electricity/hardware); elapsed time is reported separately.
 
 Run the benchmark evaluation suite from the CLI:
 ```bash
@@ -134,14 +130,14 @@ python evaluator.py
 # or via the CLI chatbot:
 python chat.py --eval
 ```
-Or switch to **📊 Evaluation Suite** in the Streamlit sidebar (`streamlit run app.py`).
+Or switch to **📊 Evaluation Suite** in the Streamlit sidebar (`streamlit run app.py`). No API key is required.
 
 | Query | Retrieved Source | Grounded Result |
 | :--- | :--- | :--- |
 | **"What is the gift approval limit?"** | Policy 04.03, Page 6 | Max **US$50** without prior written approval. |
 | **"How many paid sick days do I get?"** | Policy 03.02, Page 5 | **8 paid sick days** per calendar year. |
 | **"What is the resignation notice period?"** | Policy 06.03, Page 8 | At least **14 calendar days'** notice requested. |
-| **"Can I bring a pet dog to work?"** | Conduct & Safety | **Correctly refuses:** Not covered in the rulebook. |
+| **"Can I bring a pet dog to work?"** | No matching excerpt | **Abstains:** No sufficiently relevant passage was retrieved. |
 
 ---
 
